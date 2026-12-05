@@ -321,6 +321,8 @@ final class WPERF_Referral_Auth_System {
 	const META_REMAINING_INCENTIVE = 'wperf_remaining_incentive';
 	const META_EXPECTED_DISBURSEMENT = 'wperf_expected_disbursement';
 	const META_SALES_STATUS        = 'wperf_sales_status';
+	const META_REFERRAL_STEP_PENDING = 'wperf_referral_step_pending';
+	const META_REFERRAL_STEP_TOKEN   = 'wperf_referral_step_token';
 
 	/**
 	 * DB table name.
@@ -328,6 +330,13 @@ final class WPERF_Referral_Auth_System {
 	 * @var string
 	 */
 	private $table_name = '';
+
+	/**
+	 * Whether the current request is an AJAX registration step (JSON responses).
+	 *
+	 * @var bool
+	 */
+	private $ajax_mode = false;
 
 	/**
 	 * Constructor.
@@ -361,6 +370,10 @@ final class WPERF_Referral_Auth_System {
 		add_action( 'wp_ajax_wperf_update_sales_data', array( $this, 'ajax_update_sales_data' ) );
 		add_action( 'wp_ajax_wperf_check_phone', array( $this, 'ajax_check_phone' ) );
 		add_action( 'wp_ajax_nopriv_wperf_check_phone', array( $this, 'ajax_check_phone' ) );
+		add_action( 'wp_ajax_wperf_register_step_one', array( $this, 'ajax_register_step_one' ) );
+		add_action( 'wp_ajax_nopriv_wperf_register_step_one', array( $this, 'ajax_register_step_one' ) );
+		add_action( 'wp_ajax_wperf_referral_step', array( $this, 'ajax_referral_step' ) );
+		add_action( 'wp_ajax_nopriv_wperf_referral_step', array( $this, 'ajax_referral_step' ) );
 
 		add_action( 'wp_enqueue_scripts', array( $this, 'register_assets' ) );
 		add_action( 'admin_menu', array( $this, 'register_admin_menus' ) );
@@ -1172,7 +1185,7 @@ final class WPERF_Referral_Auth_System {
 	 * @return void
 	 */
 	public function maybe_handle_front_actions() {
-		if ( 'POST' !== strtoupper( (string) wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) || empty( $_POST['wperf_action'] ) ) {
+		if ( 'POST' !== strtoupper( (string) wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) || empty( $_POST['wperf_action'] ) || wp_doing_ajax() ) {
 			return;
 		}
 
@@ -1185,6 +1198,121 @@ final class WPERF_Referral_Auth_System {
 		if ( 'register' === $action ) {
 			$this->handle_front_register();
 		}
+
+		if ( 'referral_step' === $action ) {
+			$this->handle_referral_step();
+		}
+	}
+
+	/**
+	 * Handle the optional second registration step (refer someone).
+	 *
+	 * Works for both the AJAX request and a plain POST fallback. The step is
+	 * authorised by the one-time token issued when step 1 created the account.
+	 *
+	 * @return void
+	 */
+	private function handle_referral_step() {
+		$user_id = isset( $_POST['wperf_step_user'] ) ? absint( wp_unslash( $_POST['wperf_step_user'] ) ) : 0;
+		$token   = isset( $_POST['wperf_step_token'] ) ? sanitize_text_field( wp_unslash( $_POST['wperf_step_token'] ) ) : '';
+		$saved   = $user_id > 0 ? (string) get_user_meta( $user_id, self::META_REFERRAL_STEP_TOKEN, true ) : '';
+		$entry_id = $user_id > 0 ? absint( get_user_meta( $user_id, self::META_REFERRAL_STEP_PENDING, true ) ) : 0;
+
+		if ( '' === $token || '' === $saved || ! hash_equals( $saved, $token ) || $entry_id <= 0 ) {
+			if ( $this->ajax_mode ) {
+				wp_send_json_error( array( 'code' => 'invalid_request', 'message' => $this->get_notice_message( 'invalid_request' ) ) );
+			}
+			wp_safe_redirect( $this->get_dashboard_url() );
+			exit;
+		}
+
+		$step_action    = isset( $_POST['wperf_step_action'] ) ? sanitize_key( wp_unslash( $_POST['wperf_step_action'] ) ) : '';
+		$wants_to_refer = isset( $_POST['wperf_wants_to_refer'] ) && 'yes' === sanitize_key( wp_unslash( $_POST['wperf_wants_to_refer'] ) );
+
+		if ( 'skip' !== $step_action && $wants_to_refer ) {
+			$referral_user_name  = isset( $_POST['wperf_referral_user_name'] ) ? sanitize_text_field( wp_unslash( $_POST['wperf_referral_user_name'] ) ) : '';
+			$referral_user_phone = isset( $_POST['wperf_referral_user_phone'] ) ? $this->normalize_phone( wp_unslash( $_POST['wperf_referral_user_phone'] ) ) : '';
+			$customer_remarks    = isset( $_POST['wperf_customer_remarks'] ) ? sanitize_textarea_field( wp_unslash( $_POST['wperf_customer_remarks'] ) ) : '';
+			$owner_phone         = $this->normalize_phone( (string) get_user_meta( $user_id, self::META_PHONE, true ) );
+
+			if ( '' === $referral_user_phone ) {
+				$this->safe_redirect_with_notice( 'register', 'referral_phone_required' );
+			}
+
+			if ( '' !== $owner_phone && $referral_user_phone === $owner_phone ) {
+				$this->safe_redirect_with_notice( 'register', 'referral_phone_matches' );
+			}
+
+			global $wpdb;
+			$user_source = (string) $wpdb->get_var( $wpdb->prepare( "SELECT user_source FROM {$this->table_name} WHERE id = %d AND user_id = %d", $entry_id, $user_id ) );
+
+			// Same data the original single-page form saved when "Yes" was ticked.
+			update_user_meta( $user_id, self::META_REFERRAL_USER_NAME, $referral_user_name );
+			update_user_meta( $user_id, self::META_REFERRAL_USER_PHONE, $referral_user_phone );
+
+			// Show the referral on the registrant's own entry in the admin panel.
+			$wpdb->update(
+				$this->table_name,
+				array(
+					'referral_user_name'  => $referral_user_name,
+					'referral_user_phone' => $referral_user_phone,
+				),
+				array(
+					'id'      => $entry_id,
+					'user_id' => $user_id,
+				),
+				array( '%s', '%s' ),
+				array( '%d', '%d' )
+			);
+
+			// Referral lead entry used by the dashboard referral list and Lead Desk.
+			$this->insert_registration_entry(
+				array(
+					'user_id'             => 0,
+					'name'                => $referral_user_name,
+					'email'               => '',
+					'phone'               => $referral_user_phone,
+					'referral_user_name'  => $referral_user_name,
+					'referral_user_phone' => $referral_user_phone,
+					'referral_code'       => '',
+					'referred_by_code'    => (string) get_user_meta( $user_id, self::META_REFERRAL_ID, true ),
+					'source'              => 'referred',
+					'user_source'         => $user_source,
+					'customer_remarks'    => $customer_remarks,
+				)
+			);
+		}
+
+		delete_user_meta( $user_id, self::META_REFERRAL_STEP_PENDING );
+		delete_user_meta( $user_id, self::META_REFERRAL_STEP_TOKEN );
+
+		if ( $this->ajax_mode ) {
+			wp_send_json_success( array( 'redirect' => $this->get_dashboard_url() ) );
+		}
+
+		wp_safe_redirect( $this->get_dashboard_url() );
+		exit;
+	}
+
+	/**
+	 * AJAX: registration step 1.
+	 *
+	 * @return void
+	 */
+	public function ajax_register_step_one() {
+		$this->ajax_mode = true;
+		unset( $_POST['wperf_form_context'] ); // Step 1 is always the main registration form.
+		$this->handle_front_register();
+	}
+
+	/**
+	 * AJAX: registration step 2 (refer someone / skip).
+	 *
+	 * @return void
+	 */
+	public function ajax_referral_step() {
+		$this->ajax_mode = true;
+		$this->handle_referral_step();
 	}
 
 	/**
@@ -1360,6 +1488,10 @@ final class WPERF_Referral_Auth_System {
 			$this->safe_redirect_with_notice( 'register', 'terms_required' );
 		}
 
+		if ( ! $this->verify_turnstile() ) {
+			$this->safe_redirect_with_notice( 'register', 'captcha_failed' );
+		}
+
 		if ( '' === $email || '' === $password ) {
 			$this->safe_redirect_with_notice( 'register', 'missing_fields' );
 		}
@@ -1429,8 +1561,10 @@ final class WPERF_Referral_Auth_System {
 		$user_referral_code = $this->ensure_user_referral_code( $user_id );
 		$user_referred_by   = (string) get_user_meta( $user_id, self::META_REFERRED_BY_CODE, true );
 
+		$entry_id = 0;
 		if ( $existing_lead ) {
 			global $wpdb;
+			$entry_id = absint( $existing_lead->id );
 			$wpdb->update(
 				$this->table_name,
 				array(
@@ -1446,7 +1580,7 @@ final class WPERF_Referral_Auth_System {
 				array( '%d' )
 			);
 		} else {
-			$this->insert_registration_entry(
+			$entry_id = $this->insert_registration_entry(
 				array(
 					'user_id'              => $user_id,
 					'name'                 => $display_name,
@@ -1484,6 +1618,33 @@ final class WPERF_Referral_Auth_System {
 
 		wp_set_current_user( $user_id );
 		wp_set_auth_cookie( $user_id, true );
+
+		if ( $entry_id > 0 ) {
+			$step_token = wp_generate_password( 32, false, false );
+			update_user_meta( $user_id, self::META_REFERRAL_STEP_PENDING, $entry_id );
+			update_user_meta( $user_id, self::META_REFERRAL_STEP_TOKEN, $step_token );
+
+			if ( $this->ajax_mode ) {
+				wp_send_json_success(
+					array(
+						'user_id'     => (int) $user_id,
+						'token'       => $step_token,
+						'owner_phone' => $phone,
+						'redirect'    => $this->get_dashboard_url(),
+					)
+				);
+			}
+
+			$step_url = $this->get_current_request_url();
+			$step_url = '' !== $step_url ? remove_query_arg( array( 'wperf_notice', 'wperf_tab' ), $step_url ) : $this->get_registration_page_url();
+			wp_safe_redirect( add_query_arg( 'wperf_step', '2', $step_url ) );
+			exit;
+		}
+
+		if ( $this->ajax_mode ) {
+			wp_send_json_success( array( 'redirect' => $this->get_dashboard_url() ) );
+		}
+
 		wp_safe_redirect( $this->get_dashboard_url() );
 		exit;
 	}
@@ -1871,7 +2032,7 @@ final class WPERF_Referral_Auth_System {
 	 * Insert entry into custom registrations table.
 	 *
 	 * @param array $data Registration data.
-	 * @return void
+	 * @return int Inserted entry ID (0 on failure).
 	 */
 	private function insert_registration_entry( $data ) {
 		global $wpdb;
@@ -1905,6 +2066,8 @@ final class WPERF_Referral_Auth_System {
 			),
 			array( '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s' )
 		);
+
+		return (int) $wpdb->insert_id;
 	}
 
 	/**
@@ -2027,6 +2190,10 @@ final class WPERF_Referral_Auth_System {
 		wp_enqueue_style( 'wperf-auth-system' );
 		wp_enqueue_script( 'wperf-auth-system' );
 
+		if ( is_user_logged_in() && $this->current_user_is_referral_user() && isset( $_GET['wperf_step'] ) && '2' === sanitize_text_field( wp_unslash( $_GET['wperf_step'] ) ) && absint( get_user_meta( get_current_user_id(), self::META_REFERRAL_STEP_PENDING, true ) ) > 0 ) {
+			return $this->render_referral_step( $atts );
+		}
+
 		if ( is_user_logged_in() && $this->current_user_is_referral_user() ) {
 			ob_start();
 			?>
@@ -2069,65 +2236,230 @@ final class WPERF_Referral_Auth_System {
 			</div>
 
 			<div class="wperf-tab-panel <?php echo ( 'register' === $active_tab ) ? 'is-active' : ''; ?>" id="wperf-panel-register">
+				<div data-wperf-step-one>
 				<h3 class="wperf-title"><?php echo esc_html( $atts['register_title'] ); ?></h3>
 				<p class="wperf-copy"><?php esc_html_e( 'Create your account. Your referral code will be generated automatically.', 'wp-easy-referral' ); ?></p>
 				<?php if ( '' !== $notice_code && 'register' === $active_tab ) : ?>
 					<div class="wperf-notice wperf-notice-error"><?php echo esc_html( $this->get_notice_message( $notice_code ) ); ?></div>
 				<?php endif; ?>
-				<form class="wperf-register-form" method="post" action="" style="margin-top:24px;" data-wperf-phone-check-form data-wperf-phone-check-url="<?php echo esc_url( admin_url( 'admin-ajax.php' ) ); ?>" data-wperf-account-phone="#wperf_register_phone" data-wperf-skip-duplicate-check>
+				<div class="wperf-notice wperf-notice-error" data-wperf-ajax-error hidden></div>
+				<form class="wperf-register-form" method="post" action="" style="margin-top:24px;" data-wperf-register-ajax data-wperf-ajax-url="<?php echo esc_url( admin_url( 'admin-ajax.php' ) ); ?>">
 <p>
-						<label for="wperf_display_name"><?php esc_html_e( 'Name', 'wp-easy-referral' ); ?></label>
+						<label for="wperf_display_name"><?php esc_html_e( 'Name', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">/ আপনার নাম</span></label>
 						<input type="text" id="wperf_display_name" name="wperf_display_name" required />
 					</p>
 					<p>
-						<label for="wperf_email"><?php esc_html_e( 'Email Address', 'wp-easy-referral' ); ?></label>
+						<label for="wperf_email"><?php esc_html_e( 'Email Address', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">/ ইমেইল এড্রেস</span></label>
 						<input type="email" id="wperf_email" name="wperf_email" required />
 					</p>
 					<p>
-						<label for="wperf_register_phone"><?php esc_html_e( 'Mobile Number', 'wp-easy-referral' ); ?></label>
+						<label for="wperf_register_phone"><?php esc_html_e( 'Mobile Number', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">/ মোবাইল নম্বর</span></label>
 						<input type="text" id="wperf_register_phone" name="wperf_phone" required />
 					</p>
 					<p>
-						<label for="wperf_register_password"><?php esc_html_e( 'Password', 'wp-easy-referral' ); ?></label>
+						<label for="wperf_register_password"><?php esc_html_e( 'Password', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">/ পাসওয়ার্ড</span></label>
 						<input type="password" id="wperf_register_password" name="wperf_password" minlength="6" required /><small class="wperf-field-hint"><?php esc_html_e( 'Minimum 6 characters', 'wp-easy-referral' ); ?></small>
 					</p>
-							<p class="wperf-referral-toggle">
-								<label for="wperf_wants_to_refer"><?php esc_html_e( 'Do you want to refer someone?', 'wp-easy-referral' ); ?></label>
-								<span class="wperf-checkbox-option">
-									<input type="checkbox" id="wperf_wants_to_refer" name="wperf_wants_to_refer" value="yes" data-wperf-referral-toggle />
-									<span><?php esc_html_e( 'Yes', 'wp-easy-referral' ); ?></span>
-								</span>
-							</p>
-							<div class="wperf-referral-highlight" data-wperf-referral-fields hidden>
-								<div class="wperf-referral-grid">
-									<p>
-										<label for="wperf_referral_user_name"><?php esc_html_e( 'Referral User Name (optional)', 'wp-easy-referral' ); ?></label>
-										<input type="text" id="wperf_referral_user_name" name="wperf_referral_user_name" value="" />
-									</p>
-									<p>
-										<label for="wperf_referral_user_phone"><?php esc_html_e( "Referral's Phone Number", 'wp-easy-referral' ); ?></label>
-										<input type="text" id="wperf_referral_user_phone" name="wperf_referral_user_phone" value="" data-wperf-phone-check />
-										<small class="wperf-field-error" data-wperf-phone-error aria-live="polite"></small>
-									</p>
-								</div>
-							</div>
 					<input type="hidden" name="wperf_referred_by_code" value="<?php echo esc_attr( $ref_code ); ?>" />
 					<input type="hidden" name="wperf_action" value="register" />
 					<input type="hidden" name="wperf_user_source" value="<?php echo esc_attr( $this->get_current_user_source() ); ?>" />
 					<?php wp_nonce_field( 'wperf_front_register', 'wperf_register_nonce' ); ?>
-					<?php wp_nonce_field( 'wperf_phone_check', 'wperf_phone_check_nonce', false ); ?>
+					<?php echo $this->render_turnstile_widget(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
 					<div class="wperf-consent-field">
 								<input type="checkbox" id="wperf_terms_consent" class="wperf-terms-checkbox" name="wperf_terms_consent" value="1" required />
 								<label class="wperf-consent-label" for="wperf_terms_consent">
 									<?php esc_html_e( 'I agree to the ', 'wp-easy-referral' ); ?><a href="https://campaign.btibd.com/bti-referral-program-terms-and-conditions/" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'terms and conditions', 'wp-easy-referral' ); ?></a>
 								</label>
 							</div>
-							<p><button type="submit" class="wperf-btn"><?php esc_html_e( 'Register', 'wp-easy-referral' ); ?></button></p>
+							<p><button type="submit" class="wperf-btn"><?php esc_html_e( 'Submit & Next', 'wp-easy-referral' ); ?></button></p>
 				</form>
+				</div>
+				<div data-wperf-step-two hidden>
+					<?php echo $this->render_referral_step_form( 0, '', '' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+				</div>
 			</div>
 		</div>
 		<?php
 		return (string) ob_get_clean();
+	}
+
+	/**
+	 * Render the optional second registration step as a full card.
+	 *
+	 * Used when the page is reloaded with ?wperf_step=2 (no-JavaScript fallback).
+	 *
+	 * @param array $atts Shortcode attributes.
+	 * @return string
+	 */
+	private function render_referral_step( $atts ) {
+		$user_id     = get_current_user_id();
+		$owner_phone = (string) get_user_meta( $user_id, self::META_PHONE, true );
+		$token       = (string) get_user_meta( $user_id, self::META_REFERRAL_STEP_TOKEN, true );
+
+		return '<div class="wperf-card wperf-referral-step-card ' . esc_attr( $atts['class'] ) . '"><div class="wperf-tab-panel is-active">' . $this->render_referral_step_form( $user_id, $token, $owner_phone ) . '</div></div>';
+	}
+
+	/**
+	 * Render the step 2 form (Do you want to refer someone?).
+	 *
+	 * @param int    $user_id     Newly registered user ID.
+	 * @param string $token       One-time step token.
+	 * @param string $owner_phone Registrant's own mobile number.
+	 * @return string
+	 */
+	private function render_referral_step_form( $user_id, $token, $owner_phone ) {
+		$notice_code = isset( $_GET['wperf_step'], $_GET['wperf_notice'] ) ? sanitize_key( wp_unslash( $_GET['wperf_notice'] ) ) : '';
+
+		ob_start();
+		?>
+		<h3 class="wperf-title"><?php esc_html_e( 'Refer Someone', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">/ রেফার করুন</span></h3>
+		<p class="wperf-copy"><?php esc_html_e( 'Your account has been created. This step is optional.', 'wp-easy-referral' ); ?></p>
+		<div class="wperf-notice wperf-notice-error" data-wperf-ajax-error <?php echo '' === $notice_code ? 'hidden' : ''; ?>><?php echo '' !== $notice_code ? esc_html( $this->get_notice_message( $notice_code ) ) : ''; ?></div>
+		<form class="wperf-register-form wperf-referral-step-form" method="post" action="" data-wperf-referral-step data-wperf-ajax-url="<?php echo esc_url( admin_url( 'admin-ajax.php' ) ); ?>" data-wperf-phone-check-form data-wperf-phone-check-url="<?php echo esc_url( admin_url( 'admin-ajax.php' ) ); ?>" data-wperf-account-phone="[name=&quot;wperf_step_owner_phone&quot;]" data-wperf-skip-duplicate-check>
+			<p class="wperf-referral-toggle">
+				<label for="wperf_wants_to_refer"><?php esc_html_e( 'Do you want to refer someone?', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">(আপনি কি কাউকে রেফার করতে চান?)</span></label>
+				<span class="wperf-checkbox-option">
+					<input type="checkbox" id="wperf_wants_to_refer" name="wperf_wants_to_refer" value="yes" data-wperf-referral-toggle />
+					<span><?php esc_html_e( 'Yes', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">/ হ্যাঁ</span></span>
+				</span>
+			</p>
+			<div data-wperf-referral-fields hidden>
+				<div class="wperf-referral-grid">
+					<p>
+						<label for="wperf_referral_user_name"><?php esc_html_e( 'Name', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">/ নাম</span></label>
+						<input type="text" id="wperf_referral_user_name" name="wperf_referral_user_name" value="" />
+					</p>
+					<p>
+						<label for="wperf_referral_user_phone"><?php esc_html_e( 'Mobile Number', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">/ মোবাইল নম্বর</span></label>
+						<input type="text" id="wperf_referral_user_phone" name="wperf_referral_user_phone" value="" data-wperf-phone-check />
+						<small class="wperf-field-error" data-wperf-phone-error aria-live="polite"></small>
+					</p>
+				</div>
+				<p>
+					<label for="wperf_referral_remarks"><?php esc_html_e( 'Remark', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">/ মন্তব্য</span></label>
+					<input type="text" id="wperf_referral_remarks" name="wperf_customer_remarks" value="" />
+				</p>
+			</div>
+			<input type="hidden" name="wperf_step_owner_phone" value="<?php echo esc_attr( $owner_phone ); ?>" />
+			<input type="hidden" name="wperf_step_user" value="<?php echo esc_attr( (string) absint( $user_id ) ); ?>" />
+			<input type="hidden" name="wperf_step_token" value="<?php echo esc_attr( $token ); ?>" />
+			<input type="hidden" name="wperf_action" value="referral_step" />
+			<?php wp_nonce_field( 'wperf_phone_check', 'wperf_phone_check_nonce', false ); ?>
+			<div class="wperf-step-actions">
+				<button type="submit" class="wperf-btn" data-wperf-step-submit disabled><?php esc_html_e( 'Submit', 'wp-easy-referral' ); ?></button>
+				<button type="submit" class="wperf-btn wperf-btn-secondary" name="wperf_step_action" value="skip" formnovalidate data-wperf-skip><?php esc_html_e( 'Skip', 'wp-easy-referral' ); ?></button>
+			</div>
+		</form>
+		<?php
+		return (string) ob_get_clean();
+	}
+
+	/**
+	 * Read a value from the WPForms settings (used for the Turnstile keys).
+	 *
+	 * @param string $key WPForms setting key.
+	 * @return string
+	 */
+	private function get_wpforms_setting_value( $key ) {
+		if ( function_exists( 'wpforms_setting' ) ) {
+			return trim( (string) wpforms_setting( $key, '' ) );
+		}
+
+		$settings = get_option( 'wpforms_settings', array() );
+
+		return ( is_array( $settings ) && isset( $settings[ $key ] ) ) ? trim( (string) $settings[ $key ] ) : '';
+	}
+
+	/**
+	 * Turnstile site key (from WPForms » Settings » CAPTCHA).
+	 *
+	 * @return string
+	 */
+	private function get_turnstile_site_key() {
+		return (string) apply_filters( 'wperf_turnstile_site_key', $this->get_wpforms_setting_value( 'turnstile-site-key' ) );
+	}
+
+	/**
+	 * Turnstile secret key (from WPForms » Settings » CAPTCHA).
+	 *
+	 * @return string
+	 */
+	private function get_turnstile_secret_key() {
+		return (string) apply_filters( 'wperf_turnstile_secret_key', $this->get_wpforms_setting_value( 'turnstile-secret-key' ) );
+	}
+
+	/**
+	 * Whether Turnstile keys are available.
+	 *
+	 * @return bool
+	 */
+	private function is_turnstile_configured() {
+		return '' !== $this->get_turnstile_site_key() && '' !== $this->get_turnstile_secret_key();
+	}
+
+	/**
+	 * Render the Cloudflare Turnstile widget and enqueue its script.
+	 *
+	 * @return string
+	 */
+	private function render_turnstile_widget() {
+		if ( ! $this->is_turnstile_configured() ) {
+			return '';
+		}
+
+		wp_enqueue_script(
+			'wperf-cf-turnstile',
+			'https://challenges.cloudflare.com/turnstile/v0/api.js',
+			array(),
+			null, // phpcs:ignore WordPress.WP.EnqueuedResourceParameters.MissingVersion
+			array(
+				'in_footer' => true,
+				'strategy'  => 'defer',
+			)
+		);
+
+		return '<div class="wperf-turnstile"><div class="cf-turnstile" data-sitekey="' . esc_attr( $this->get_turnstile_site_key() ) . '"></div></div>';
+	}
+
+	/**
+	 * Verify the submitted Turnstile token with Cloudflare.
+	 *
+	 * @return bool
+	 */
+	private function verify_turnstile() {
+		if ( ! $this->is_turnstile_configured() ) {
+			return true;
+		}
+
+		$token = isset( $_POST['cf-turnstile-response'] ) ? sanitize_text_field( wp_unslash( $_POST['cf-turnstile-response'] ) ) : '';
+		if ( '' === $token ) {
+			return false;
+		}
+
+		$body = array(
+			'secret'   => $this->get_turnstile_secret_key(),
+			'response' => $token,
+		);
+
+		if ( ! empty( $_SERVER['REMOTE_ADDR'] ) ) {
+			$body['remoteip'] = sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) );
+		}
+
+		$response = wp_remote_post(
+			'https://challenges.cloudflare.com/turnstile/v0/siteverify',
+			array(
+				'timeout' => 15,
+				'body'    => $body,
+			)
+		);
+
+		if ( is_wp_error( $response ) ) {
+			return false;
+		}
+
+		$result = json_decode( wp_remote_retrieve_body( $response ), true );
+
+		return is_array( $result ) && ! empty( $result['success'] );
 	}
 
 	/**
@@ -2168,8 +2500,8 @@ final class WPERF_Referral_Auth_System {
 
 				<?php if ( ! $show_thanks ) : ?>
 				<form class="wperf-register-form" method="post" action="" style="margin-top:25px;">
-					<p><label for="wperf_display_name_shared"><?php esc_html_e( 'Name', 'wp-easy-referral' ); ?></label><input type="text" id="wperf_display_name_shared" name="wperf_display_name" required /></p>
-					<p><label for="wperf_register_phone_shared"><?php esc_html_e( 'Mobile Number', 'wp-easy-referral' ); ?></label><input type="text" id="wperf_register_phone_shared" name="wperf_phone" required /></p>
+					<p><label for="wperf_display_name_shared"><?php esc_html_e( 'Name', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">/ আপনার নাম</span></label><input type="text" id="wperf_display_name_shared" name="wperf_display_name" required /></p>
+					<p><label for="wperf_register_phone_shared"><?php esc_html_e( 'Mobile Number', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">/ মোবাইল নম্বর</span></label><input type="text" id="wperf_register_phone_shared" name="wperf_phone" required /></p>
 					<input type="hidden" name="wperf_referral_user_name" value="<?php echo isset( $ref_data['name'] ) ? esc_attr( $ref_data['name'] ) : ''; ?>" />
 					<input type="hidden" name="wperf_referral_user_phone" value="<?php echo isset( $ref_data['phone'] ) ? esc_attr( $ref_data['phone'] ) : ''; ?>" />
 					<input type="hidden" name="wperf_referred_by_code" value="<?php echo esc_attr( $ref_code ); ?>" />
@@ -2231,11 +2563,11 @@ final class WPERF_Referral_Auth_System {
 		?>
 		<form class="wperf-phone-login-form" method="post" action="">
 			<p>
-				<label for="wperf_user_phone"><?php esc_html_e( 'Mobile Number', 'wp-easy-referral' ); ?></label>
+				<label for="wperf_user_phone"><?php esc_html_e( 'Mobile Number', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">/ মোবাইল নম্বর</span></label>
 				<input type="text" id="wperf_user_phone" name="wperf_phone" required />
 			</p>
 			<p>
-				<label for="wperf_user_password"><?php esc_html_e( 'Password', 'wp-easy-referral' ); ?></label>
+				<label for="wperf_user_password"><?php esc_html_e( 'Password', 'wp-easy-referral' ); ?> <span class="wperf-label-bn">/ পাসওয়ার্ড</span></label>
 				<input type="password" id="wperf_user_password" name="wperf_password" required />
 			</p>
 			<input type="hidden" name="wperf_action" value="login" />
@@ -4343,6 +4675,7 @@ final class WPERF_Referral_Auth_System {
 			'invalid_referral'      => __( 'Referral information is invalid.', 'wp-easy-referral' ),
 			'registration_failed'   => __( 'Registration failed. Please try again.', 'wp-easy-referral' ),
 			'referral_added'        => __( 'Referral user added successfully.', 'wp-easy-referral' ),
+			'captcha_failed'        => __( 'Please complete the security check and try again.', 'wp-easy-referral' ),
 			'google_not_configured' => __( 'Google login is not configured yet.', 'wp-easy-referral' ),
 			'google_state_invalid'  => __( 'Google login session expired. Please try again.', 'wp-easy-referral' ),
 			'google_token_failed'   => __( 'Google token request failed.', 'wp-easy-referral' ),
@@ -4407,6 +4740,15 @@ final class WPERF_Referral_Auth_System {
 	 * @return void
 	 */
 	private function safe_redirect_with_notice( $tab, $notice ) {
+		if ( $this->ajax_mode ) {
+			wp_send_json_error(
+				array(
+					'code'    => sanitize_key( $notice ),
+					'message' => $this->get_notice_message( $notice ),
+				)
+			);
+		}
+
 		$redirect_base = $this->get_registration_page_url();
 		$current_url   = $this->get_current_request_url();
 
@@ -4510,7 +4852,7 @@ final class WPERF_Referral_Auth_System {
 	 * @return string
 	 */
 	private function get_css() {
-		return '.wperf-card{--wperf-bg:#ffffff;--wperf-text:#111827;--wperf-muted:#667085;--wperf-border:#e5e7eb;--wperf-primary:#111827;--wperf-shadow:0 20px 50px rgba(2,6,23,.08);max-width:920px;margin:0 auto;background:var(--wperf-bg);border:1px solid var(--wperf-border);border-radius:18px;box-shadow:var(--wperf-shadow);overflow:hidden}.wperf-tab-nav{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:8px;background:#f3f4f6;border-bottom:1px solid var(--wperf-border)}.wperf-tab-btn{border:0;border-radius:12px;background:transparent;color:#374151;font-size:15px;font-weight:600;padding:14px 18px;cursor:pointer}.wperf-tab-btn.is-active{background:#fff;color:#111827;box-shadow:0 4px 14px rgba(0,0,0,.06)}.wperf-tab-panel{display:none;padding:28px}.wperf-tab-panel.is-active{display:block}.wperf-title{margin:0 0 8px;font-size:28px;line-height:1.15;font-weight:700;color:var(--wperf-text)}.wperf-subtitle{margin:28px 0 14px;font-size:18px;font-weight:700;color:var(--wperf-text)}.wperf-copy{margin:0 0 24px;color:var(--wperf-muted);font-size:15px;line-height:1.65}.wperf-phone-login-form p,.wperf-register-form p{margin:0 0 18px}.wperf-phone-login-form label,.wperf-register-form label{display:block;margin:0 0 8px;font-size:14px;font-weight:600;color:var(--wperf-text)}.wperf-phone-login-form input[type=text],.wperf-phone-login-form input[type=email],.wperf-phone-login-form input[type=password],.wperf-register-form input[type=text],.wperf-register-form input[type=email],.wperf-register-form input[type=password]{width:100%;height:50px;padding:0 16px;border:1px solid #d1d5db;border-radius:12px;font-size:15px;box-sizing:border-box}.wperf-referral-highlight{background:#f8fafc;border:1px solid #dbe4ee;border-radius:14px;padding:16px 16px 0;margin:0 0 20px}.wperf-referral-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.wperf-btn{display:inline-flex!important;align-items:center;justify-content:center;gap:10px;min-height:50px;padding:0 20px;border:0;border-radius:12px;font-size:15px;font-weight:700;text-decoration:none;cursor:pointer;background:var(--wperf-primary)!important;color:#fff!important}.wperf-btn-google{background:#fff!important;color:#111827!important;border:1px solid #d1d5db!important;width:100%;margin-top:12px}.wperf-google-icon{display:inline-flex;align-items:center}.wperf-btn-secondary{background:#fff!important;color:#111827!important;border:1px solid var(--wperf-border)!important}.wperf-actions,.wperf-share-actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:18px}.wperf-logged-in,.wperf-dashboard{padding:30px}.wperf-notice{padding:14px 16px;border-radius:12px;font-size:14px;margin-bottom:18px}.wperf-notice-warning{background:#fff7ed;border:1px solid #fed7aa;color:#9a3412}.wperf-notice-error{padding:0;margin:-6px 0 14px;border:0;background:transparent;color:#dc2626;font-size:12px;line-height:1.5}.wperf-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:20px}.wperf-stat-box{padding:18px;border:1px solid #e5e7eb;border-radius:14px;background:#f9fafb}.wperf-stat-label{font-size:13px;color:#667085;margin-bottom:8px}.wperf-stat-value{font-size:22px;font-weight:700;color:#111827;word-break:break-word}.wperf-small{font-size:16px}.wperf-share-card-link{text-decoration:none}.wperf-share-card{position:relative;overflow:hidden;min-height:370px;border-radius:0;padding:26px;display:flex;align-items:flex-end;color:#fff;margin-top:10px}.wperf-share-overlay{position:absolute;inset:0;background:linear-gradient(180deg,rgba(17,24,39,.08),rgba(17,24,39,.58))}.wperf-share-content{position:relative;z-index:2}.wperf-share-kicker{font-size:13px;letter-spacing:.08em;text-transform:uppercase;opacity:.9}.wperf-share-name{margin:10px 0 8px;font-size:30px;color:#fff}.wperf-share-code{display:inline-block;padding:10px 14px;border-radius:999px;background:rgba(255,255,255,.12);backdrop-filter:blur(6px);font-weight:700}.wperf-share-message{margin:16px 0 0;font-size:18px;max-width:420px;color:#fff}.wperf-consent-field{display:flex!important;align-items:flex-start;gap:10px;margin:14px 0}.wperf-terms-checkbox{display:inline-block!important;appearance:auto!important;-webkit-appearance:checkbox!important;width:18px!important;height:18px!important;min-width:18px!important;margin:3px 0 0!important;opacity:1!important;visibility:visible!important;position:static!important;clip:auto!important;pointer-events:auto!important}.wperf-consent-label{display:inline!important;font-weight:400;line-height:1.5;margin:0}.wperf-consent-label a{text-decoration:underline}.wperf-share-link-box,.wperf-profile-extra{margin-top:16px;padding:14px 16px;border:1px solid #e5e7eb;border-radius:12px;background:#fff}.wperf-table{width:100%;border-collapse:collapse}.wperf-table th,.wperf-table td{padding:12px 10px;border-bottom:1px solid #e5e7eb;text-align:left;font-size:14px}.wperf-brochure-modal[hidden]{display:none!important}.wperf-brochure-modal{position:fixed;inset:0;z-index:99999;background:rgba(17,24,39,.72);padding:24px;display:flex;align-items:center;justify-content:center}.wperf-brochure-dialog{position:relative;width:min(960px,100%);max-height:90vh;background:#fff;border-radius:16px;padding:20px 20px 16px;box-sizing:border-box;display:flex;flex-direction:column;gap:14px}.wperf-brochure-close{position:absolute;top:10px;right:12px;border:0;background:transparent;font-size:28px;line-height:1;cursor:pointer;color:#111827}.wperf-brochure-frame-wrap{margin-top:22px}.wperf-brochure-frame{width:100%;height:min(70vh,720px);border:1px solid #e5e7eb;border-radius:10px;background:#fff}.wperf-brochure-footer{display:flex;justify-content:flex-end}.wperf-shared-banner-image{display:block;width:100%;height:auto;max-height:none;border-radius:0}.wperf-shared-banner-image-mobile{display:none}.wperf-add-referral-modal[hidden]{display:none!important}.wperf-add-referral-modal{position:fixed;inset:0;z-index:99999;background:rgba(17,24,39,.72);padding:24px;display:flex;align-items:center;justify-content:center}.wperf-lead-search-form{margin:0 0 18px}.wperf-lead-search-form p{display:flex;gap:10px;align-items:center}.wperf-lead-search-form input[type=search]{width:min(360px,100%);height:42px;padding:0 12px;border:1px solid #d1d5db;border-radius:10px}.wperf-field-hint{display:block;margin-top:6px;color:#6b7280;font-size:13px}.wperf-field-error{display:block;min-height:18px;margin-top:5px;color:#dc2626;font-size:12px;line-height:1.4}.wperf-checkbox-option{display:inline-flex!important;align-items:center;gap:8px;margin-top:8px;font-weight:400}.wperf-checkbox-option span{color:var(--wperf-text)}.wperf-checkbox-option input[type=checkbox]{display:inline-block!important;appearance:auto!important;-webkit-appearance:checkbox!important;width:16px!important;height:16px!important;margin:0!important;opacity:1!important;position:static!important;visibility:visible!important}.wperf-share-link-box{display:block}.wperf-copy-link-row{display:flex;gap:8px;align-items:center;margin-top:8px}.wperf-copy-link-input{flex:1;width:100%;height:42px;border:1px solid #d1d5db;border-radius:8px;padding:0 12px;background:#fff;color:#111827;box-sizing:border-box}.wperf-copy-link-btn{border:0!important;border-radius:8px!important;padding:10px 16px!important;background:#000!important;color:#fff!important;cursor:pointer!important;font-weight:700!important;line-height:1!important}.wperf-copy-link-btn:hover,.wperf-copy-link-btn:focus{background:#111!important;color:#fff!important}.wperf-copy-feedback{display:inline-block;margin-top:6px;font-style:normal;font-size:12px;font-weight:700;color:#047857}.wperf-lead-pagination{display:flex;justify-content:center;width:100%;margin-top:24px}.wperf-lead-pagination>ul.page-numbers{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:8px;margin:0;padding:0;list-style:none}.wperf-lead-pagination>ul.page-numbers>li{margin:0;padding:0}.wperf-lead-pagination .page-numbers a.page-numbers,.wperf-lead-pagination .page-numbers span.page-numbers{display:inline-flex;align-items:center;justify-content:center;min-width:40px;height:40px;padding:0 12px;box-sizing:border-box;border:1px solid #d1d5db;border-radius:8px;background:#fff;color:#111827;font-size:14px;font-weight:700;line-height:1;text-decoration:none;transition:border-color .2s ease,background-color .2s ease,color .2s ease}.wperf-lead-pagination .page-numbers a.page-numbers:hover,.wperf-lead-pagination .page-numbers a.page-numbers:focus{border-color:#111827;background:#f3f4f6;color:#111827}.wperf-lead-pagination .page-numbers span.page-numbers.current{border-color:#111827;background:#111827;color:#fff}.wperf-lead-pagination .page-numbers span.page-numbers.dots{min-width:auto;padding:0 4px;border-color:transparent;background:transparent}.wperf-user-dashboard-card,.wperf-shared-page-card,.wperf-public-share-card{max-width:1180px;border:0;border-radius:28px;background:#f4f7fb;box-shadow:0 24px 70px rgba(15,23,42,.12)}.wperf-user-dashboard,.wperf-shared-page,.wperf-public-share-page{padding:34px;background:linear-gradient(180deg,#f8fafc 0%,#eef3f8 100%)}.wperf-user-dashboard-header,.wperf-lead-desk-header{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;padding:24px 26px;margin-bottom:22px;border:1px solid #dce4ee;border-radius:20px;background:#fff;box-shadow:0 12px 30px rgba(15,23,42,.06)}.wperf-user-dashboard-header .wperf-copy,.wperf-lead-desk-header .wperf-copy{margin-bottom:0}.wperf-dashboard-stats{grid-template-columns:repeat(3,minmax(0,1fr));margin:0 0 22px}.wperf-dashboard-stats .wperf-stat-box{position:relative;min-height:116px;padding:20px 22px;border:1px solid #dce4ee;border-radius:18px;background:#fff;box-shadow:0 10px 24px rgba(15,23,42,.045);overflow:hidden}.wperf-dashboard-stats .wperf-stat-box:after{content:"";position:absolute;right:-20px;bottom:-34px;width:92px;height:92px;border-radius:50%;background:rgba(15,23,42,.035)}.wperf-dashboard-stats .wperf-stat-label{position:relative;z-index:1;font-size:12px;font-weight:700;letter-spacing:.05em;text-transform:uppercase}.wperf-dashboard-stats .wperf-stat-value{position:relative;z-index:1;font-size:24px;line-height:1.25}.wperf-dashboard-panel{padding:24px;margin-top:22px;border:1px solid #dce4ee;border-radius:22px;background:#fff;box-shadow:0 14px 34px rgba(15,23,42,.055)}.wperf-referral-card-panel>.wperf-subtitle{margin-top:0}.wperf-referral-card-panel .wperf-share-card{border-radius:22px;box-shadow:0 22px 46px rgba(15,23,42,.2);transition:transform .25s ease,box-shadow .25s ease}.wperf-referral-card-panel .wperf-share-card-link:hover .wperf-share-card{transform:translateY(-3px);box-shadow:0 28px 54px rgba(15,23,42,.24)}.wperf-share-card{aspect-ratio:16/7;min-height:0;border-radius:24px;padding:34px;margin-top:14px;background-color:#111827;box-shadow:0 20px 50px rgba(15,23,42,.2)}.wperf-share-overlay{background:linear-gradient(135deg,rgba(15,23,42,.1),rgba(15,23,42,.78))}.wperf-share-kicker{display:inline-flex;padding:7px 10px;border:1px solid rgba(255,255,255,.28);border-radius:999px;background:rgba(15,23,42,.18);font-weight:700}.wperf-share-name{font-size:36px;line-height:1.1}.wperf-share-code{padding:11px 16px;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.14)}.wperf-share-message{font-size:19px;line-height:1.55}.wperf-referral-card-panel .wperf-share-actions{padding-top:2px}.wperf-referral-card-panel .wperf-share-link-box{padding:18px;border-color:#dce4ee;background:#f8fafc}.wperf-dashboard-brochure-btn{display:flex!important;width:max-content;margin:22px auto 0}.wperf-referral-list-add-btn{flex:0 0 auto;min-height:44px;padding:0 16px}.wperf-section-heading{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-bottom:16px}.wperf-section-heading .wperf-subtitle{margin:3px 0 0}.wperf-section-eyebrow{display:block;color:#64748b;font-size:11px;font-weight:800;letter-spacing:.1em;text-transform:uppercase}.wperf-section-count{display:inline-flex;align-items:center;justify-content:center;min-width:42px;height:42px;padding:0 12px;border-radius:999px;background:#111827;color:#fff;font-size:14px;font-weight:800}.wperf-table-wrap{overflow:hidden;border:1px solid #dce4ee;border-radius:16px;background:#fff}.wperf-referral-list-table th,.wperf-project-table th,.wperf-lead-table th,.wperf-lead-child-table th{padding:14px 16px;background:#eef2f7;color:#334155;font-size:12px;font-weight:800;letter-spacing:.04em;text-transform:uppercase}.wperf-referral-list-table td,.wperf-project-table td{padding:15px 16px}.wperf-referral-list-table tbody tr:hover,.wperf-project-table tbody tr:hover{background:#f8fafc}.wperf-status-badge{display:inline-flex;align-items:center;min-height:28px;padding:0 10px;border:1px solid #cbd5e1;border-radius:999px;background:#f8fafc;color:#334155;font-size:12px;font-weight:700}.wperf-empty-state{padding:34px;border:1px dashed #cbd5e1;border-radius:16px;background:#f8fafc;color:#64748b;text-align:center}.wperf-shared-page-card{overflow:visible}.wperf-shared-page{padding-top:26px}.wperf-shared-page .wperf-shared-banner-image{border-radius:22px;box-shadow:0 18px 42px rgba(15,23,42,.14)}.wperf-shared-page .wperf-notice{margin-top:22px}.wperf-shared-page .wperf-brochure-row{justify-content:center;padding:20px;margin-top:24px;border:1px solid #dce4ee;border-radius:18px;background:#fff}.wperf-project-offers{padding:24px;margin-top:26px;border:1px solid #dce4ee;border-radius:22px;background:#fff;box-shadow:0 14px 34px rgba(15,23,42,.055)}.wperf-project-link{display:inline-flex;align-items:center;justify-content:center;min-height:36px;padding:0 15px;border-radius:9px;background:#111827;color:#fff!important;font-size:13px;font-weight:800;text-decoration:none!important}.wperf-project-link:hover,.wperf-project-link:focus{background:#334155;color:#fff!important}.wperf-agent-login-wrap{max-width:560px;margin:50px auto;border:0;border-radius:24px;background:#eef3f8;box-shadow:0 24px 70px rgba(15,23,42,.14)}.wperf-agent-login-shell{padding:10px}.wperf-agent-login-header{padding:28px 28px 22px;border-radius:18px 18px 0 0;background:#111827}.wperf-agent-login-header .wperf-section-eyebrow{color:#cbd5e1}.wperf-agent-login-header .wperf-title{margin-top:6px;color:#fff}.wperf-agent-login-header .wperf-copy{margin-bottom:0;color:#cbd5e1}.wperf-agent-login-form{padding:26px 28px 28px;border-radius:0 0 18px 18px;background:#fff}.wperf-agent-login-form #loginform{margin:0}.wperf-agent-login-form #loginform p{margin:0 0 18px}.wperf-agent-login-form #loginform label{display:block;margin-bottom:8px;color:#111827;font-size:14px;font-weight:700}.wperf-agent-login-form #loginform input[type=text],.wperf-agent-login-form #loginform input[type=password]{display:block;width:100%;height:50px;padding:0 15px;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:11px;background:#fff;color:#111827;font-size:15px}.wperf-agent-login-form #loginform input[type=text]:focus,.wperf-agent-login-form #loginform input[type=password]:focus{border-color:#111827;outline:2px solid rgba(17,24,39,.12);outline-offset:1px}.wperf-agent-login-form #loginform .login-remember label{display:flex;align-items:center;gap:8px;margin:0;font-weight:500}.wperf-agent-login-form #loginform .login-remember input{width:17px;height:17px;margin:0}.wperf-agent-login-form #loginform .login-submit{margin-bottom:0}.wperf-agent-login-form #wp-submit{display:inline-flex;align-items:center;justify-content:center;width:100%;min-height:50px;padding:0 20px;border:0;border-radius:11px;background:#111827;color:#fff;font-size:15px;font-weight:800;cursor:pointer}.wperf-agent-login-form #wp-submit:hover,.wperf-agent-login-form #wp-submit:focus{background:#334155}.wperf-lead-desk-card{border:0;border-radius:24px;background:#eef3f8;box-shadow:0 24px 70px rgba(15,23,42,.12)}.wperf-lead-desk-shell{padding:30px!important}.wperf-lead-toolbar{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:16px 18px;margin-bottom:18px;border:1px solid #dce4ee;border-radius:16px;background:#fff;box-shadow:0 10px 24px rgba(15,23,42,.045)}.wperf-lead-summary{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.wperf-lead-summary span{display:inline-flex;align-items:center;min-height:34px;padding:0 11px;border-radius:999px;background:#eef2f7;color:#475569;font-size:12px;font-weight:700}.wperf-lead-summary strong{margin-right:4px;color:#0f172a;font-size:14px}.wperf-lead-search-form{margin:0}.wperf-lead-search-form p{margin:0}.wperf-lead-table-wrap{border:1px solid #dce4ee;border-radius:18px;background:#fff;box-shadow:0 12px 30px rgba(15,23,42,.05)}.wperf-lead-table{min-width:1180px}.wperf-lead-table td{padding:13px 14px;vertical-align:middle}.wperf-lead-row{transition:background-color .2s ease}.wperf-lead-row:hover{background:#eef6ff!important}.wperf-lead-status{min-height:38px!important;padding:0 10px!important;border-color:#cbd5e1!important;border-radius:9px!important;background:#fff!important}.wperf-lead-remarks{min-height:64px!important;padding:9px 10px!important;border-color:#cbd5e1!important;border-radius:9px!important;background:#fff!important}.wperf-customer-remarks-readonly{min-width:190px;max-width:260px;min-height:44px;padding:9px 10px;border:1px solid #e2e8f0;border-radius:9px;background:#f8fafc;color:#475569;font-size:13px;line-height:1.45;white-space:pre-wrap;word-break:break-word}.wperf-add-referral-modal textarea#wperf_add_referral_customer_remarks,.wperf-customer-remarks-input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #d1d5db;border-radius:10px;background:#fff;color:#111827;font:inherit;line-height:1.45;resize:vertical}.wperf-customer-remarks-cell{min-width:260px}.wperf-customer-remarks-cell .wperf-btn-save-customer-remarks{min-height:34px;margin-top:8px;padding:0 12px;font-size:12px}.wperf-customer-remarks-msg{display:inline-block;margin-left:8px;font-size:12px;font-weight:700}.wperf-btn-save-lead,.wperf-btn-view-referrals,.wperf-btn-close-referrals{border-radius:9px!important}.wperf-lead-popup-panel{border-color:#cbd5e1!important;border-radius:16px!important;background:#f8fafc!important;box-shadow:inset 0 0 0 1px rgba(255,255,255,.7)!important}.wperf-lead-child-table{background:#fff;border-radius:12px;overflow:hidden}.wperf-public-share-wrap{display:flex;align-items:center;min-height:70vh;padding-left:24px;padding-right:24px;box-sizing:border-box}.wperf-public-share-card{width:min(1180px,100%);max-width:1180px}.wperf-public-share-page{padding:38px}.wperf-public-share-page .wperf-share-card{width:100%;aspect-ratio:16/9;min-height:520px;margin-top:0;background-size:contain!important;background-repeat:no-repeat!important;background-position:center!important}.wperf-public-share-page .wperf-share-content{max-width:720px}.wperf-public-share-page>.wperf-actions{justify-content:center;margin-top:28px}.wperf-virtual-page{padding:30px 16px; width: 100%}.wperf-incentive-subtitle{margin:8px 0 0;color:#64748b;font-size:14px;line-height:1.55}.wperf-incentive-table th,.wperf-incentive-table td{padding:15px 16px}.wperf-sale-table{min-width:1680px}.wperf-sale-main-table{min-width:680px}.wperf-sale-table th{padding:14px 12px;background:#eef2f7;color:#334155;font-size:12px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;white-space:nowrap}.wperf-sale-table td{padding:12px;vertical-align:middle}.wperf-sale-table input[type=text],.wperf-sale-table input[type=date],.wperf-sale-table textarea{width:180px;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:9px;background:#fff;color:#111827;font:inherit;font-size:13px}.wperf-sale-table input[type=text],.wperf-sale-table input[type=date]{height:40px;padding:0 10px}.wperf-sale-table textarea{min-height:66px;padding:9px 10px;resize:vertical}.wperf-sale-table .wperf-btn{min-height:36px;padding:0 12px;font-size:12px}.wperf-sale-msg{display:block;margin-top:6px;font-size:12px;font-weight:700}.wperf-sale-popup-header{display:flex;align-items:center;justify-content:space-between;gap:15px;margin-bottom:15px}.wperf-sale-popup-header h4{margin:0}.wperf-sale-modal-row .wperf-lead-popup-panel{padding:18px}.wperf-sale-child-table{min-width:1680px}@media (max-width:980px){.wperf-dashboard-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.wperf-lead-toolbar{align-items:stretch;flex-direction:column}.wperf-lead-search-form p{width:100%}.wperf-lead-search-form input[type=search]{flex:1;width:auto;max-width:none}}@media (max-width:767px){.wperf-user-dashboard,.wperf-shared-page,.wperf-public-share-page,.wperf-lead-desk-shell{padding:18px!important}.wperf-user-dashboard-header,.wperf-lead-desk-header{align-items:stretch;flex-direction:column;padding:20px}.wperf-user-dashboard-header .wperf-actions,.wperf-lead-desk-header .wperf-actions{margin-top:0}.wperf-dashboard-stats{grid-template-columns:1fr}.wperf-dashboard-panel,.wperf-project-offers{padding:18px}.wperf-section-heading{align-items:flex-start;flex-wrap:wrap}.wperf-share-card{aspect-ratio:16/9;min-height:0;padding:24px}.wperf-share-name{font-size:30px}.wperf-share-message{font-size:16px}.wperf-copy-link-row{align-items:stretch;flex-direction:column}.wperf-copy-link-btn{min-height:42px}.wperf-lead-search-form p{align-items:stretch;flex-direction:column}.wperf-lead-search-form .wperf-btn{width:100%}.wperf-agent-login-wrap{margin:24px auto}.wperf-agent-login-header,.wperf-agent-login-form{padding:22px}.wperf-referral-list-add-btn{width:100%}.wperf-public-share-page .wperf-share-card{aspect-ratio:16/9;min-height:0}}@media (max-width:767px){.wperf-tab-panel,.wperf-logged-in,.wperf-dashboard{padding:20px}.wperf-title{font-size:24px}.wperf-stats,.wperf-referral-grid{grid-template-columns:1fr}.wperf-shared-banner-image-desktop{display:none!important}.wperf-shared-banner-image-mobile{display:block!important}}';
+		return '.wperf-card{--wperf-bg:#ffffff;--wperf-text:#111827;--wperf-muted:#667085;--wperf-border:#e5e7eb;--wperf-primary:#111827;--wperf-shadow:0 20px 50px rgba(2,6,23,.08);max-width:920px;margin:0 auto;background:var(--wperf-bg);border:1px solid var(--wperf-border);border-radius:18px;box-shadow:var(--wperf-shadow);overflow:hidden}.wperf-tab-nav{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:8px;background:#f3f4f6;border-bottom:1px solid var(--wperf-border)}.wperf-tab-btn{border:0;border-radius:12px;background:transparent;color:#374151;font-size:15px;font-weight:600;padding:14px 18px;cursor:pointer}.wperf-tab-btn.is-active{background:#fff;color:#111827;box-shadow:0 4px 14px rgba(0,0,0,.06)}.wperf-tab-panel{display:none;padding:28px}.wperf-tab-panel.is-active{display:block}.wperf-title{margin:0 0 8px;font-size:28px;line-height:1.15;font-weight:700;color:var(--wperf-text)}.wperf-subtitle{margin:28px 0 14px;font-size:18px;font-weight:700;color:var(--wperf-text)}.wperf-copy{margin:0 0 24px;color:var(--wperf-muted);font-size:15px;line-height:1.65}.wperf-phone-login-form p,.wperf-register-form p{margin:0 0 18px}.wperf-phone-login-form label,.wperf-register-form label{display:block;margin:0 0 8px;font-size:14px;font-weight:600;color:var(--wperf-text)}.wperf-phone-login-form input[type=text],.wperf-phone-login-form input[type=email],.wperf-phone-login-form input[type=password],.wperf-register-form input[type=text],.wperf-register-form input[type=email],.wperf-register-form input[type=password]{width:100%;height:50px;padding:0 16px;border:1px solid #d1d5db;border-radius:12px;font-size:15px;box-sizing:border-box}.wperf-referral-highlight{background:#f8fafc;border:1px solid #dbe4ee;border-radius:14px;padding:16px 16px 0;margin:0 0 20px}.wperf-referral-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.wperf-btn{display:inline-flex!important;align-items:center;justify-content:center;gap:10px;min-height:50px;padding:0 20px;border:0;border-radius:12px;font-size:15px;font-weight:700;text-decoration:none;cursor:pointer;background:var(--wperf-primary)!important;color:#fff!important}.wperf-btn-google{background:#fff!important;color:#111827!important;border:1px solid #d1d5db!important;width:100%;margin-top:12px}.wperf-google-icon{display:inline-flex;align-items:center}.wperf-btn-secondary{background:#fff!important;color:#111827!important;border:1px solid var(--wperf-border)!important}.wperf-actions,.wperf-share-actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:18px}.wperf-logged-in,.wperf-dashboard{padding:30px}.wperf-notice{padding:14px 16px;border-radius:12px;font-size:14px;margin-bottom:18px}.wperf-notice-warning{background:#fff7ed;border:1px solid #fed7aa;color:#9a3412}.wperf-notice-error{padding:0;margin:-6px 0 14px;border:0;background:transparent;color:#dc2626;font-size:12px;line-height:1.5}.wperf-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:20px}.wperf-stat-box{padding:18px;border:1px solid #e5e7eb;border-radius:14px;background:#f9fafb}.wperf-stat-label{font-size:13px;color:#667085;margin-bottom:8px}.wperf-stat-value{font-size:22px;font-weight:700;color:#111827;word-break:break-word}.wperf-small{font-size:16px}.wperf-share-card-link{text-decoration:none}.wperf-share-card{position:relative;overflow:hidden;min-height:370px;border-radius:0;padding:26px;display:flex;align-items:flex-end;color:#fff;margin-top:10px}.wperf-share-overlay{position:absolute;inset:0;background:linear-gradient(180deg,rgba(17,24,39,.08),rgba(17,24,39,.58))}.wperf-share-content{position:relative;z-index:2}.wperf-share-kicker{font-size:13px;letter-spacing:.08em;text-transform:uppercase;opacity:.9}.wperf-share-name{margin:10px 0 8px;font-size:30px;color:#fff}.wperf-share-code{display:inline-block;padding:10px 14px;border-radius:999px;background:rgba(255,255,255,.12);backdrop-filter:blur(6px);font-weight:700}.wperf-share-message{margin:16px 0 0;font-size:18px;max-width:420px;color:#fff}.wperf-consent-field{display:flex!important;align-items:flex-start;gap:10px;margin:14px 0}.wperf-terms-checkbox{display:inline-block!important;appearance:auto!important;-webkit-appearance:checkbox!important;width:18px!important;height:18px!important;min-width:18px!important;margin:3px 0 0!important;opacity:1!important;visibility:visible!important;position:static!important;clip:auto!important;pointer-events:auto!important}.wperf-consent-label{display:inline!important;font-weight:400;line-height:1.5;margin:0}.wperf-consent-label a{text-decoration:underline}.wperf-label-bn{font-family:"Hind Siliguri","Noto Sans Bengali","Nirmala UI",Vrinda,"Bangla Sangam MN","Kohinoor Bangla",SolaimanLipi,sans-serif;font-weight:500}.wperf-turnstile{margin:6px 0 14px;min-height:65px}.wperf-step-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:6px}.wperf-referral-step-form textarea,.wperf-referral-step-form input[type=text]{width:100%;box-sizing:border-box}.wperf-share-link-box,.wperf-profile-extra{margin-top:16px;padding:14px 16px;border:1px solid #e5e7eb;border-radius:12px;background:#fff}.wperf-table{width:100%;border-collapse:collapse}.wperf-table th,.wperf-table td{padding:12px 10px;border-bottom:1px solid #e5e7eb;text-align:left;font-size:14px}.wperf-brochure-modal[hidden]{display:none!important}.wperf-brochure-modal{position:fixed;inset:0;z-index:99999;background:rgba(17,24,39,.72);padding:24px;display:flex;align-items:center;justify-content:center}.wperf-brochure-dialog{position:relative;width:min(960px,100%);max-height:90vh;background:#fff;border-radius:16px;padding:20px 20px 16px;box-sizing:border-box;display:flex;flex-direction:column;gap:14px}.wperf-brochure-close{position:absolute;top:10px;right:12px;border:0;background:transparent;font-size:28px;line-height:1;cursor:pointer;color:#111827}.wperf-brochure-frame-wrap{margin-top:22px}.wperf-brochure-frame{width:100%;height:min(70vh,720px);border:1px solid #e5e7eb;border-radius:10px;background:#fff}.wperf-brochure-footer{display:flex;justify-content:flex-end}.wperf-shared-banner-image{display:block;width:100%;height:auto;max-height:none;border-radius:0}.wperf-shared-banner-image-mobile{display:none}.wperf-add-referral-modal[hidden]{display:none!important}.wperf-add-referral-modal{position:fixed;inset:0;z-index:99999;background:rgba(17,24,39,.72);padding:24px;display:flex;align-items:center;justify-content:center}.wperf-lead-search-form{margin:0 0 18px}.wperf-lead-search-form p{display:flex;gap:10px;align-items:center}.wperf-lead-search-form input[type=search]{width:min(360px,100%);height:42px;padding:0 12px;border:1px solid #d1d5db;border-radius:10px}.wperf-field-hint{display:block;margin-top:6px;color:#6b7280;font-size:13px}.wperf-field-error{display:block;min-height:18px;margin-top:5px;color:#dc2626;font-size:12px;line-height:1.4}.wperf-checkbox-option{display:inline-flex!important;align-items:center;gap:8px;margin-top:8px;font-weight:400}.wperf-checkbox-option span{color:var(--wperf-text)}.wperf-checkbox-option input[type=checkbox]{display:inline-block!important;appearance:auto!important;-webkit-appearance:checkbox!important;width:16px!important;height:16px!important;margin:0!important;opacity:1!important;position:static!important;visibility:visible!important}.wperf-share-link-box{display:block}.wperf-copy-link-row{display:flex;gap:8px;align-items:center;margin-top:8px}.wperf-copy-link-input{flex:1;width:100%;height:42px;border:1px solid #d1d5db;border-radius:8px;padding:0 12px;background:#fff;color:#111827;box-sizing:border-box}.wperf-copy-link-btn{border:0!important;border-radius:8px!important;padding:10px 16px!important;background:#000!important;color:#fff!important;cursor:pointer!important;font-weight:700!important;line-height:1!important}.wperf-copy-link-btn:hover,.wperf-copy-link-btn:focus{background:#111!important;color:#fff!important}.wperf-copy-feedback{display:inline-block;margin-top:6px;font-style:normal;font-size:12px;font-weight:700;color:#047857}.wperf-lead-pagination{display:flex;justify-content:center;width:100%;margin-top:24px}.wperf-lead-pagination>ul.page-numbers{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:8px;margin:0;padding:0;list-style:none}.wperf-lead-pagination>ul.page-numbers>li{margin:0;padding:0}.wperf-lead-pagination .page-numbers a.page-numbers,.wperf-lead-pagination .page-numbers span.page-numbers{display:inline-flex;align-items:center;justify-content:center;min-width:40px;height:40px;padding:0 12px;box-sizing:border-box;border:1px solid #d1d5db;border-radius:8px;background:#fff;color:#111827;font-size:14px;font-weight:700;line-height:1;text-decoration:none;transition:border-color .2s ease,background-color .2s ease,color .2s ease}.wperf-lead-pagination .page-numbers a.page-numbers:hover,.wperf-lead-pagination .page-numbers a.page-numbers:focus{border-color:#111827;background:#f3f4f6;color:#111827}.wperf-lead-pagination .page-numbers span.page-numbers.current{border-color:#111827;background:#111827;color:#fff}.wperf-lead-pagination .page-numbers span.page-numbers.dots{min-width:auto;padding:0 4px;border-color:transparent;background:transparent}.wperf-user-dashboard-card,.wperf-shared-page-card,.wperf-public-share-card{max-width:1180px;border:0;border-radius:28px;background:#f4f7fb;box-shadow:0 24px 70px rgba(15,23,42,.12)}.wperf-user-dashboard,.wperf-shared-page,.wperf-public-share-page{padding:34px;background:linear-gradient(180deg,#f8fafc 0%,#eef3f8 100%)}.wperf-user-dashboard-header,.wperf-lead-desk-header{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;padding:24px 26px;margin-bottom:22px;border:1px solid #dce4ee;border-radius:20px;background:#fff;box-shadow:0 12px 30px rgba(15,23,42,.06)}.wperf-user-dashboard-header .wperf-copy,.wperf-lead-desk-header .wperf-copy{margin-bottom:0}.wperf-dashboard-stats{grid-template-columns:repeat(3,minmax(0,1fr));margin:0 0 22px}.wperf-dashboard-stats .wperf-stat-box{position:relative;min-height:116px;padding:20px 22px;border:1px solid #dce4ee;border-radius:18px;background:#fff;box-shadow:0 10px 24px rgba(15,23,42,.045);overflow:hidden}.wperf-dashboard-stats .wperf-stat-box:after{content:"";position:absolute;right:-20px;bottom:-34px;width:92px;height:92px;border-radius:50%;background:rgba(15,23,42,.035)}.wperf-dashboard-stats .wperf-stat-label{position:relative;z-index:1;font-size:12px;font-weight:700;letter-spacing:.05em;text-transform:uppercase}.wperf-dashboard-stats .wperf-stat-value{position:relative;z-index:1;font-size:24px;line-height:1.25}.wperf-dashboard-panel{padding:24px;margin-top:22px;border:1px solid #dce4ee;border-radius:22px;background:#fff;box-shadow:0 14px 34px rgba(15,23,42,.055)}.wperf-referral-card-panel>.wperf-subtitle{margin-top:0}.wperf-referral-card-panel .wperf-share-card{border-radius:22px;box-shadow:0 22px 46px rgba(15,23,42,.2);transition:transform .25s ease,box-shadow .25s ease}.wperf-referral-card-panel .wperf-share-card-link:hover .wperf-share-card{transform:translateY(-3px);box-shadow:0 28px 54px rgba(15,23,42,.24)}.wperf-share-card{aspect-ratio:16/7;min-height:0;border-radius:24px;padding:34px;margin-top:14px;background-color:#111827;box-shadow:0 20px 50px rgba(15,23,42,.2)}.wperf-share-overlay{background:linear-gradient(135deg,rgba(15,23,42,.1),rgba(15,23,42,.78))}.wperf-share-kicker{display:inline-flex;padding:7px 10px;border:1px solid rgba(255,255,255,.28);border-radius:999px;background:rgba(15,23,42,.18);font-weight:700}.wperf-share-name{font-size:36px;line-height:1.1}.wperf-share-code{padding:11px 16px;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.14)}.wperf-share-message{font-size:19px;line-height:1.55}.wperf-referral-card-panel .wperf-share-actions{padding-top:2px}.wperf-referral-card-panel .wperf-share-link-box{padding:18px;border-color:#dce4ee;background:#f8fafc}.wperf-dashboard-brochure-btn{display:flex!important;width:max-content;margin:22px auto 0}.wperf-referral-list-add-btn{flex:0 0 auto;min-height:44px;padding:0 16px}.wperf-section-heading{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-bottom:16px}.wperf-section-heading .wperf-subtitle{margin:3px 0 0}.wperf-section-eyebrow{display:block;color:#64748b;font-size:11px;font-weight:800;letter-spacing:.1em;text-transform:uppercase}.wperf-section-count{display:inline-flex;align-items:center;justify-content:center;min-width:42px;height:42px;padding:0 12px;border-radius:999px;background:#111827;color:#fff;font-size:14px;font-weight:800}.wperf-table-wrap{overflow:hidden;border:1px solid #dce4ee;border-radius:16px;background:#fff}.wperf-referral-list-table th,.wperf-project-table th,.wperf-lead-table th,.wperf-lead-child-table th{padding:14px 16px;background:#eef2f7;color:#334155;font-size:12px;font-weight:800;letter-spacing:.04em;text-transform:uppercase}.wperf-referral-list-table td,.wperf-project-table td{padding:15px 16px}.wperf-referral-list-table tbody tr:hover,.wperf-project-table tbody tr:hover{background:#f8fafc}.wperf-status-badge{display:inline-flex;align-items:center;min-height:28px;padding:0 10px;border:1px solid #cbd5e1;border-radius:999px;background:#f8fafc;color:#334155;font-size:12px;font-weight:700}.wperf-empty-state{padding:34px;border:1px dashed #cbd5e1;border-radius:16px;background:#f8fafc;color:#64748b;text-align:center}.wperf-shared-page-card{overflow:visible}.wperf-shared-page{padding-top:26px}.wperf-shared-page .wperf-shared-banner-image{border-radius:22px;box-shadow:0 18px 42px rgba(15,23,42,.14)}.wperf-shared-page .wperf-notice{margin-top:22px}.wperf-shared-page .wperf-brochure-row{justify-content:center;padding:20px;margin-top:24px;border:1px solid #dce4ee;border-radius:18px;background:#fff}.wperf-project-offers{padding:24px;margin-top:26px;border:1px solid #dce4ee;border-radius:22px;background:#fff;box-shadow:0 14px 34px rgba(15,23,42,.055)}.wperf-project-link{display:inline-flex;align-items:center;justify-content:center;min-height:36px;padding:0 15px;border-radius:9px;background:#111827;color:#fff!important;font-size:13px;font-weight:800;text-decoration:none!important}.wperf-project-link:hover,.wperf-project-link:focus{background:#334155;color:#fff!important}.wperf-agent-login-wrap{max-width:560px;margin:50px auto;border:0;border-radius:24px;background:#eef3f8;box-shadow:0 24px 70px rgba(15,23,42,.14)}.wperf-agent-login-shell{padding:10px}.wperf-agent-login-header{padding:28px 28px 22px;border-radius:18px 18px 0 0;background:#111827}.wperf-agent-login-header .wperf-section-eyebrow{color:#cbd5e1}.wperf-agent-login-header .wperf-title{margin-top:6px;color:#fff}.wperf-agent-login-header .wperf-copy{margin-bottom:0;color:#cbd5e1}.wperf-agent-login-form{padding:26px 28px 28px;border-radius:0 0 18px 18px;background:#fff}.wperf-agent-login-form #loginform{margin:0}.wperf-agent-login-form #loginform p{margin:0 0 18px}.wperf-agent-login-form #loginform label{display:block;margin-bottom:8px;color:#111827;font-size:14px;font-weight:700}.wperf-agent-login-form #loginform input[type=text],.wperf-agent-login-form #loginform input[type=password]{display:block;width:100%;height:50px;padding:0 15px;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:11px;background:#fff;color:#111827;font-size:15px}.wperf-agent-login-form #loginform input[type=text]:focus,.wperf-agent-login-form #loginform input[type=password]:focus{border-color:#111827;outline:2px solid rgba(17,24,39,.12);outline-offset:1px}.wperf-agent-login-form #loginform .login-remember label{display:flex;align-items:center;gap:8px;margin:0;font-weight:500}.wperf-agent-login-form #loginform .login-remember input{width:17px;height:17px;margin:0}.wperf-agent-login-form #loginform .login-submit{margin-bottom:0}.wperf-agent-login-form #wp-submit{display:inline-flex;align-items:center;justify-content:center;width:100%;min-height:50px;padding:0 20px;border:0;border-radius:11px;background:#111827;color:#fff;font-size:15px;font-weight:800;cursor:pointer}.wperf-agent-login-form #wp-submit:hover,.wperf-agent-login-form #wp-submit:focus{background:#334155}.wperf-lead-desk-card{border:0;border-radius:24px;background:#eef3f8;box-shadow:0 24px 70px rgba(15,23,42,.12)}.wperf-lead-desk-shell{padding:30px!important}.wperf-lead-toolbar{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:16px 18px;margin-bottom:18px;border:1px solid #dce4ee;border-radius:16px;background:#fff;box-shadow:0 10px 24px rgba(15,23,42,.045)}.wperf-lead-summary{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.wperf-lead-summary span{display:inline-flex;align-items:center;min-height:34px;padding:0 11px;border-radius:999px;background:#eef2f7;color:#475569;font-size:12px;font-weight:700}.wperf-lead-summary strong{margin-right:4px;color:#0f172a;font-size:14px}.wperf-lead-search-form{margin:0}.wperf-lead-search-form p{margin:0}.wperf-lead-table-wrap{border:1px solid #dce4ee;border-radius:18px;background:#fff;box-shadow:0 12px 30px rgba(15,23,42,.05)}.wperf-lead-table{min-width:1180px}.wperf-lead-table td{padding:13px 14px;vertical-align:middle}.wperf-lead-row{transition:background-color .2s ease}.wperf-lead-row:hover{background:#eef6ff!important}.wperf-lead-status{min-height:38px!important;padding:0 10px!important;border-color:#cbd5e1!important;border-radius:9px!important;background:#fff!important}.wperf-lead-remarks{min-height:64px!important;padding:9px 10px!important;border-color:#cbd5e1!important;border-radius:9px!important;background:#fff!important}.wperf-customer-remarks-readonly{min-width:190px;max-width:260px;min-height:44px;padding:9px 10px;border:1px solid #e2e8f0;border-radius:9px;background:#f8fafc;color:#475569;font-size:13px;line-height:1.45;white-space:pre-wrap;word-break:break-word}.wperf-add-referral-modal textarea#wperf_add_referral_customer_remarks,.wperf-customer-remarks-input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #d1d5db;border-radius:10px;background:#fff;color:#111827;font:inherit;line-height:1.45;resize:vertical}.wperf-customer-remarks-cell{min-width:260px}.wperf-customer-remarks-cell .wperf-btn-save-customer-remarks{min-height:34px;margin-top:8px;padding:0 12px;font-size:12px}.wperf-customer-remarks-msg{display:inline-block;margin-left:8px;font-size:12px;font-weight:700}.wperf-btn-save-lead,.wperf-btn-view-referrals,.wperf-btn-close-referrals{border-radius:9px!important}.wperf-lead-popup-panel{border-color:#cbd5e1!important;border-radius:16px!important;background:#f8fafc!important;box-shadow:inset 0 0 0 1px rgba(255,255,255,.7)!important}.wperf-lead-child-table{background:#fff;border-radius:12px;overflow:hidden}.wperf-public-share-wrap{display:flex;align-items:center;min-height:70vh;padding-left:24px;padding-right:24px;box-sizing:border-box}.wperf-public-share-card{width:min(1180px,100%);max-width:1180px}.wperf-public-share-page{padding:38px}.wperf-public-share-page .wperf-share-card{width:100%;aspect-ratio:16/9;min-height:520px;margin-top:0;background-size:contain!important;background-repeat:no-repeat!important;background-position:center!important}.wperf-public-share-page .wperf-share-content{max-width:720px}.wperf-public-share-page>.wperf-actions{justify-content:center;margin-top:28px}.wperf-virtual-page{padding:30px 16px; width: 100%}.wperf-incentive-subtitle{margin:8px 0 0;color:#64748b;font-size:14px;line-height:1.55}.wperf-incentive-table th,.wperf-incentive-table td{padding:15px 16px}.wperf-sale-table{min-width:1680px}.wperf-sale-main-table{min-width:680px}.wperf-sale-table th{padding:14px 12px;background:#eef2f7;color:#334155;font-size:12px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;white-space:nowrap}.wperf-sale-table td{padding:12px;vertical-align:middle}.wperf-sale-table input[type=text],.wperf-sale-table input[type=date],.wperf-sale-table textarea{width:180px;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:9px;background:#fff;color:#111827;font:inherit;font-size:13px}.wperf-sale-table input[type=text],.wperf-sale-table input[type=date]{height:40px;padding:0 10px}.wperf-sale-table textarea{min-height:66px;padding:9px 10px;resize:vertical}.wperf-sale-table .wperf-btn{min-height:36px;padding:0 12px;font-size:12px}.wperf-sale-msg{display:block;margin-top:6px;font-size:12px;font-weight:700}.wperf-sale-popup-header{display:flex;align-items:center;justify-content:space-between;gap:15px;margin-bottom:15px}.wperf-sale-popup-header h4{margin:0}.wperf-sale-modal-row .wperf-lead-popup-panel{padding:18px}.wperf-sale-child-table{min-width:1680px}@media (max-width:980px){.wperf-dashboard-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.wperf-lead-toolbar{align-items:stretch;flex-direction:column}.wperf-lead-search-form p{width:100%}.wperf-lead-search-form input[type=search]{flex:1;width:auto;max-width:none}}@media (max-width:767px){.wperf-user-dashboard,.wperf-shared-page,.wperf-public-share-page,.wperf-lead-desk-shell{padding:18px!important}.wperf-user-dashboard-header,.wperf-lead-desk-header{align-items:stretch;flex-direction:column;padding:20px}.wperf-user-dashboard-header .wperf-actions,.wperf-lead-desk-header .wperf-actions{margin-top:0}.wperf-dashboard-stats{grid-template-columns:1fr}.wperf-dashboard-panel,.wperf-project-offers{padding:18px}.wperf-section-heading{align-items:flex-start;flex-wrap:wrap}.wperf-share-card{aspect-ratio:16/9;min-height:0;padding:24px}.wperf-share-name{font-size:30px}.wperf-share-message{font-size:16px}.wperf-copy-link-row{align-items:stretch;flex-direction:column}.wperf-copy-link-btn{min-height:42px}.wperf-lead-search-form p{align-items:stretch;flex-direction:column}.wperf-lead-search-form .wperf-btn{width:100%}.wperf-agent-login-wrap{margin:24px auto}.wperf-agent-login-header,.wperf-agent-login-form{padding:22px}.wperf-referral-list-add-btn{width:100%}.wperf-public-share-page .wperf-share-card{aspect-ratio:16/9;min-height:0}}@media (max-width:767px){.wperf-tab-panel,.wperf-logged-in,.wperf-dashboard{padding:20px}.wperf-title{font-size:24px}.wperf-stats,.wperf-referral-grid{grid-template-columns:1fr}.wperf-shared-banner-image-desktop{display:none!important}.wperf-shared-banner-image-mobile{display:block!important}}';
 	}
 
 	/**
@@ -4678,6 +5020,9 @@ document.addEventListener('DOMContentLoaded', function () {
 			if (form.dataset.wperfSubmitting === '1') {
 				return;
 			}
+			if (form.hasAttribute('data-wperf-referral-step')) {
+				return;
+			}
 			var toggle = form.querySelector('[data-wperf-referral-toggle]');
 			if (toggle && !toggle.checked) {
 				return;
@@ -4691,6 +5036,207 @@ document.addEventListener('DOMContentLoaded', function () {
 				}
 				form.dataset.wperfSubmitting = '1';
 				HTMLFormElement.prototype.submit.call(form);
+			});
+		});
+	});
+
+	function showStepError(box, message) {
+		if (!box) {
+			return;
+		}
+		box.textContent = message || '';
+		box.hidden = !message;
+	}
+
+	function resetTurnstile(form) {
+		if (!window.turnstile) {
+			return;
+		}
+		var widget = form.querySelector('.cf-turnstile');
+		try {
+			window.turnstile.reset(widget);
+		} catch (e) {
+			try { window.turnstile.reset(); } catch (err) {}
+		}
+	}
+
+	function parseJson(response) {
+		return response.text().then(function (text) {
+			try {
+				return JSON.parse(text);
+			} catch (e) {
+				return null;
+			}
+		});
+	}
+
+	// Registration step 1: AJAX submit, then reveal step 2 without a page reload.
+	document.querySelectorAll('[data-wperf-register-ajax]').forEach(function (form) {
+		var panel = form.closest('.wperf-tab-panel');
+		var wrapper = form.closest('[data-wperf-tabs]');
+		var stepOne = panel ? panel.querySelector('[data-wperf-step-one]') : null;
+		var stepTwo = panel ? panel.querySelector('[data-wperf-step-two]') : null;
+		var errorBox = stepOne ? stepOne.querySelector('[data-wperf-ajax-error]') : null;
+		var button = form.querySelector('button[type="submit"]');
+		var endpoint = form.getAttribute('data-wperf-ajax-url');
+
+		form.addEventListener('submit', function (event) {
+			if (!window.fetch || !window.FormData || !endpoint) {
+				return;
+			}
+			event.preventDefault();
+			if (form.dataset.wperfBusy === '1') {
+				return;
+			}
+
+			form.dataset.wperfBusy = '1';
+			if (button) {
+				button.disabled = true;
+			}
+			showStepError(errorBox, '');
+
+			var data = new FormData(form);
+			data.append('action', 'wperf_register_step_one');
+
+			fetch(endpoint, { method: 'POST', body: data, credentials: 'same-origin' })
+				.then(parseJson)
+				.then(function (result) {
+					form.dataset.wperfBusy = '0';
+					if (button) {
+						button.disabled = false;
+					}
+
+					if (!result || !result.success || !result.data) {
+						showStepError(errorBox, result && result.data && result.data.message ? result.data.message : 'Registration failed. Please try again.');
+						resetTurnstile(form);
+						return;
+					}
+
+					if (!result.data.token || !stepTwo) {
+						window.location.href = result.data.redirect;
+						return;
+					}
+
+					var stepForm = stepTwo.querySelector('form');
+					if (stepForm) {
+						stepForm.querySelector('[name="wperf_step_user"]').value = result.data.user_id;
+						stepForm.querySelector('[name="wperf_step_token"]').value = result.data.token;
+						stepForm.querySelector('[name="wperf_step_owner_phone"]').value = result.data.owner_phone || '';
+						stepForm.setAttribute('data-wperf-dashboard-url', result.data.redirect || '');
+					}
+
+					if (stepOne) {
+						stepOne.hidden = true;
+					}
+					var nav = wrapper ? wrapper.querySelector('.wperf-tab-nav') : null;
+					if (nav) {
+						nav.hidden = true;
+					}
+					stepTwo.hidden = false;
+					stepTwo.scrollIntoView({ behavior: 'smooth', block: 'start' });
+				})
+				.catch(function () {
+					form.dataset.wperfBusy = '0';
+					if (button) {
+						button.disabled = false;
+					}
+					showStepError(errorBox, 'Registration failed. Please try again.');
+					resetTurnstile(form);
+				});
+		});
+	});
+
+	// Registration step 2: optional referral. Submit is enabled only when "Yes" is ticked.
+	document.querySelectorAll('[data-wperf-referral-step]').forEach(function (form) {
+		var toggle = form.querySelector('[data-wperf-referral-toggle]');
+		var submitButton = form.querySelector('[data-wperf-step-submit]');
+		var skipButton = form.querySelector('[data-wperf-skip]');
+		var phoneInput = form.querySelector('[data-wperf-phone-check]');
+		var errorBox = form.parentNode ? form.parentNode.querySelector('[data-wperf-ajax-error]') : null;
+		var endpoint = form.getAttribute('data-wperf-ajax-url');
+
+		function syncSubmit() {
+			if (submitButton) {
+				submitButton.disabled = !(toggle && toggle.checked);
+			}
+		}
+
+		if (toggle) {
+			toggle.addEventListener('change', syncSubmit);
+		}
+		syncSubmit();
+
+		function setBusy(busy) {
+			form.dataset.wperfBusy = busy ? '1' : '0';
+			if (skipButton) {
+				skipButton.disabled = busy;
+			}
+			if (busy && submitButton) {
+				submitButton.disabled = true;
+			} else {
+				syncSubmit();
+			}
+		}
+
+		function send(skip) {
+			setBusy(true);
+			showStepError(errorBox, '');
+
+			var data = new FormData(form);
+			data.append('action', 'wperf_referral_step');
+			if (skip) {
+				data.set('wperf_step_action', 'skip');
+			}
+
+			fetch(endpoint, { method: 'POST', body: data, credentials: 'same-origin' })
+				.then(parseJson)
+				.then(function (result) {
+					if (result && result.success && result.data && result.data.redirect) {
+						window.location.href = result.data.redirect;
+						return;
+					}
+					setBusy(false);
+					showStepError(errorBox, result && result.data && result.data.message ? result.data.message : 'Could not save. Please try again.');
+				})
+				.catch(function () {
+					setBusy(false);
+					showStepError(errorBox, 'Could not save. Please try again.');
+				});
+		}
+
+		form.addEventListener('submit', function (event) {
+			var skip = !!(event.submitter && event.submitter.hasAttribute('data-wperf-skip'));
+
+			if (!window.fetch || !window.FormData || !endpoint) {
+				if (!skip && !(toggle && toggle.checked)) {
+					event.preventDefault();
+				}
+				return;
+			}
+
+			event.preventDefault();
+			if (form.dataset.wperfBusy === '1') {
+				return;
+			}
+
+			if (skip) {
+				send(true);
+				return;
+			}
+
+			if (!(toggle && toggle.checked)) {
+				return;
+			}
+
+			var check = phoneInput ? checkPhone(form, phoneInput) : Promise.resolve(true);
+			check.then(function (valid) {
+				if (!valid) {
+					if (phoneInput) {
+						phoneInput.focus();
+					}
+					return;
+				}
+				send(false);
 			});
 		});
 	});
